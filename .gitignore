@@ -1,0 +1,7 @@
+__pycache__/
+.build/
+# results written by evaluate.py runs
+/score*.json
+# upload bundle and a copy of flash-linear-attention, used only for timing comparisons
+experiments/*.tgz
+experiments/gdn_prefill/fla_chunk/
