@@ -9,26 +9,28 @@ Measured on an NVIDIA L4 with the organizers' evaluator, at the scored sizes. Al
 
 | Kernel | Size | Baseline | This entry | Speedup |
 |---|---|---:|---:|---:|
-| `conv1d_prefill` | 64 × 512 | 96.47 ms | 3.456 ms | 27.9× |
-| | 1 × 16384 | 48.36 ms | 1.726 ms | 28.0× |
-| `conv1d_decode` | B = 512 | 1.561 ms | 0.279 ms | 5.6× |
+| `conv1d_prefill` | 64 × 512 | 96.51 ms | 3.455 ms | 27.9× |
+| | 1 × 16384 | 48.33 ms | 1.725 ms | 28.0× |
+| `conv1d_decode` | B = 512 | 1.561 ms | 0.280 ms | 5.6× |
 | | B = 64 | 0.133 ms | 0.036 ms | 3.7× |
-| `gdn_prefill` | 64 × 512 | 115.36 ms | 2.708 ms | 42.6× |
-| | 1 × 16384 | 84.85 ms | 1.533 ms | 55.4× |
-| `gdn_decode` | B = 512 | 22.78 ms | 4.690 ms | 4.9× |
-| | B = 64 | 2.783 ms | 0.593 ms | 4.7× |
-| `gated_rmsnorm` | 1,048,576 rows | 37.69 ms | 3.434 ms | 11.0× |
-| | 1,024 rows | 0.041 ms | 0.0082 ms | 5.0× |
+| `gdn_prefill` | 64 × 512 | 114.45 ms | 2.636 ms | 43.4× |
+| | 1 × 16384 | 90.36 ms | 1.510 ms | 59.8× |
+| `gdn_decode` | B = 512 | 22.78 ms | 4.686 ms | 4.9× |
+| | B = 64 | 2.782 ms | 0.592 ms | 4.7× |
+| `gated_rmsnorm` | 1,048,576 rows | 37.66 ms | 3.434 ms | 11.0× |
+| | 1,024 rows | 0.041 ms | 0.0092 ms | 4.5× |
 
 | Full model | Baseline | This entry | Speedup |
 |---|---:|---:|---:|
-| Prefill, 1 × 4096 | 631.1 ms | 99.5 ms | 6.3× |
-| Prefill, 8 × 512 | 580.7 ms | 102.3 ms | 5.7× |
-| Prefill, 8 × 4096 | 5105.9 ms | 882.2 ms | 5.8× |
-| Decode step, 1 sequence after 4096 tokens | 42.74 ms | 4.00 ms | 10.7× |
-| Decode step, 64 sequences after 1024 tokens | 67.46 ms | 11.76 ms | 5.7× |
+| Prefill, 1 × 4096 | 621.6 ms | 75.7 ms | 8.2× |
+| Prefill, 8 × 512 | 574.2 ms | 72.6 ms | 7.9× |
+| Prefill, 8 × 4096 | 5111.7 ms | 679.7 ms | 7.5× |
+| Decode step, 1 sequence after 4096 tokens | 42.06 ms | 4.00 ms | 10.5× |
+| Decode step, 64 sequences after 1024 tokens | 67.42 ms | 11.80 ms | 5.7× |
 
-The full model agrees with the base model on 99.42% of next tokens (limit: 98%), with a mean KL of 9.6e-4 (limit: 1e-2).
+The full model agrees with the base model on 99.2% of next tokens (limit: 98%), with a mean KL of 1.6e-3 (limit: 1e-2).
+On two larger tests it agrees on 99.0% (14,240 tokens of English and code, `experiments/backbone/agree.py`) and 98.6%
+(30,400 tokens of 16 other languages and code, `experiments/backbone/kinds.py`).
 
 ## Build and run
 
@@ -52,7 +54,8 @@ modal run modal_eval.py --scored --args "submission"
 
 ## How it works
 
-An L4 has plenty of compute for this model but little memory bandwidth, so most of the design is about moving less data.
+An L4 has plenty of compute but little memory bandwidth, so the kernels and the decode steps are designed to move less
+data. The full model's prefill is different: it is limited by how fast the GPU can multiply.
 
 **Kernels.** Each one is a single launch that reads its input once.
 
@@ -68,7 +71,12 @@ An L4 has plenty of compute for this model but little memory bandwidth, so most 
 
 - Projections that read the same input are merged into one matrix multiply.
 - A prefill runs each layer through the prompt in pieces that fit in the L2 cache. The convolution and the delta rule
-  carry their state from piece to piece.
+  carry their state from piece to piece. The loops that launch these pieces are in C++, because Python was too slow to
+  keep the GPU busy.
+- Nine tenths of the prefill's multiplications use 8-bit integers, which Tensor Cores multiply twice as fast as bf16.
+  Every token has its own scale for its inputs, and every output has its own scale for its weights. The weights are
+  rounded while the model loads, using a text that the base model wrote itself from 64 short prompts. This makes
+  loading take about a minute.
 - Decode is limited by memory speed, so weights and attention caches are stored in 8 bits, and the delta rule's state is
   written back once every 16 steps instead of every step. The steps run as one CUDA graph.
 
@@ -87,8 +95,10 @@ An L4 has plenty of compute for this model but little memory bandwidth, so most 
 
 ## Credits
 
-- **cuBLAS**, through PyTorch, does the prefill's large matrix multiplies.
+- **cuBLAS** does the prefill's large matrix multiplies.
 - **PyTorch's scaled dot-product attention** (FlashAttention, Tri Dao et al.) does the prefill's full attention.
+- The 8-bit weights are rounded with the method of *GPTQ* (Elias Frantar et al., 2022), and evening out large and small
+  input channels is the idea of *SmoothQuant* (Guangxuan Xiao et al., 2022). The code for both was written for this entry.
 - The way of processing the delta rule in chunks follows *Parallelizing Linear Transformers with the Delta Rule over
   Sequence Length* and *Gated Delta Networks* (Songlin Yang et al.). Their library,
   [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (MIT), was used for timing comparisons;

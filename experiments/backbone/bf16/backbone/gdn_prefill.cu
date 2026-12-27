@@ -15,7 +15,6 @@
 //     L_ij = beta_i rk_i rk_j (k_i.k_j) e^{gc_i-gc_j}, j < i;   M = (I + L)^-1;   vn = M R
 //     o_i  = rq_i (e^{gc_i} S^T q_i + sum_{j<=i} (q_i.k_j) rk_j e^{gc_i-gc_j} vn_j)
 //     S    = e^{gc_last} S + sum_j k_j rk_j e^{gc_last-gc_j} vn_j^T
-// Here the gates come straight from an 8-bit multiply (mul8.cu): a = A * scale[token] * R[head], and b likewise with R + heads.
 #include <cuda_bf16.h>
 #include <stdint.h>
 using bf16 = __nv_bfloat16;
@@ -51,8 +50,7 @@ struct alignas(16) Shared {                                    // one chunk, pre
 
 template <int W, int P>                               // worker and helper warps per block; a head is split over 8/W blocks
 __global__ void __launch_bounds__(32 * (W + P)) gdn_prefill_k(
-    const bf16* __restrict__ qkv, const int* __restrict__ a, const int* __restrict__ b, const float* __restrict__ scale,
-    const float* __restrict__ R, const float* __restrict__ A_log,
+    const bf16* __restrict__ qkv, const bf16* __restrict__ a, const bf16* __restrict__ b, const float* __restrict__ A_log,
     const float* __restrict__ dt_bias, float* __restrict__ state, bf16* __restrict__ out, int T, int heads, int ab_stride, int B, bool resume) {
     constexpr int PARTS = 8 / W;
     __shared__ Shared sh[P + 1];                                  // chunk n uses sh[n % (P + 1)]
@@ -68,23 +66,19 @@ __global__ void __launch_bounds__(32 * (W + P)) gdn_prefill_k(
         const int e16 = l & 15;
         const bool isk = l >= 16;
         const float rate = expf(A_log[h]), bias = dt_bias[h];
-        const int* ab = (isk ? b : a) + (size_t)seq * ab_stride + h;
-        const float rab = R[(isk ? heads : 0) + h];
+        const bf16* ab = (isk ? b : a) + (size_t)seq * ab_stride + h;
         const uint4* src = reinterpret_cast<const uint4*>(x + (isk ? heads * D : 0)) + e16;
         uint4 n[C];                                                // q (lanes 0-15) or k (16-31) of this helper's next chunk
-        int nab;
-        float ns;
+        bf16 nab;
         auto fetch = [&](int c0) {
             #pragma unroll
             for (int i = 0; i < C; ++i) n[i] = src[(size_t)min(c0 + i, T - 1) * (row / 8)];
-            const size_t tok = (size_t)min(c0 + e16, T - 1) * B;
-            nab = ab[tok * ab_stride];
-            ns = scale[tok + seq];
+            nab = ab[(size_t)min(c0 + e16, T - 1) * B * ab_stride];
         };
         auto prepare = [&](Shared& s, int c0) {
             #pragma unroll
             for (int i = 0; i < C; ++i) reinterpret_cast<uint4*>(s.KQ[isk][i])[e16] = n[i];
-            const float gate = nab * ns * rab;
+            const float gate = float(nab);
             const bool in = c0 + e16 < T;
             fetch(c0 + P * C);
             float gc = 0.f;
@@ -257,13 +251,13 @@ __global__ void __launch_bounds__(32 * (W + P)) gdn_prefill_k(
         so[((i >> 2) * 8 + 2 * j + (i & 1)) * D + ((i & 2) ? 8 : 0)] = s[i >> 3][(i >> 2) & 1][i & 3];
 }
 
-extern "C" int gdn_prefill_launch(const bf16* qkv, const int* a, const int* b, const float* scale, const float* r, const float* A_log, const float* dt_bias,
+extern "C" int gdn_prefill_launch(const bf16* qkv, const bf16* a, const bf16* b, const float* A_log, const float* dt_bias,
                                   float* state, bf16* o, int B, int T, int heads, int ab_stride, int resume, cudaStream_t stream) {
     if (B <= 0 || T <= 0) return 0;
     static const int sms = [] { int d, n; cudaGetDevice(&d); cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d); return n; }();
     if (B * heads * 4 <= sms)    // enough processors: split each head over 4 blocks, so that a chunk takes as little time as possible
-        gdn_prefill_k<2, 2><<<B * heads * 4, 32 * 4, 0, stream>>>(qkv, a, b, scale, r, A_log, dt_bias, state, o, T, heads, ab_stride, B, resume);
+        gdn_prefill_k<2, 2><<<B * heads * 4, 32 * 4, 0, stream>>>(qkv, a, b, A_log, dt_bias, state, o, T, heads, ab_stride, B, resume);
     else                         // otherwise 2 blocks per head, with more workers per helper (also one prompt on an L4)
-        gdn_prefill_k<4, 3><<<B * heads * 2, 32 * 7, 0, stream>>>(qkv, a, b, scale, r, A_log, dt_bias, state, o, T, heads, ab_stride, B, resume);
+        gdn_prefill_k<4, 3><<<B * heads * 2, 32 * 7, 0, stream>>>(qkv, a, b, A_log, dt_bias, state, o, T, heads, ab_stride, B, resume);
     return cudaGetLastError();
 }

@@ -1,18 +1,16 @@
-"""Qwen3.5-0.8B with one-pass CUDA kernels around cuBLAS matrix multiplies.
+"""The submission before its prefill used 8-bit multiplies, kept for comparison.
+
+Qwen3.5-0.8B with one-pass CUDA kernels around cuBLAS matrix multiplies.
 
 - Projections that read the same input are merged into one multiply: [qkv | z | a | b], [gate | up], [q | k | v].
 - Output projections add straight into the residual stream (h += y W).
 - The last layer computes only what the next-token logits need: K and V for every position, the rest for the last one.
 - Rows are time-major (token, sequence), and each layer of a prefill runs through the prompt in pieces of time whose
   intermediate results fit in the L2 cache. The delta rule and the convolution carry their state from piece to piece.
-- Nine tenths of the prefill's multiplications run in 8 bits, at twice the rate of bf16 (mul8.cu): the input projections and
-  the MLPs of all layers but the last. The kernels around them scale the numbers while loading and storing them.
 - Decode steps run as a CUDA graph over fixed buffers. They are limited by memory speed, so they move fewer bytes: weights
   and attention caches in 8 bits (qmm.cu, attn_step.cu), and a Gated DeltaNet state written once in 16 steps (gdn_step.cu).
 """
 import ctypes as ct
-import functools
-import json
 from pathlib import Path
 
 import torch
@@ -45,23 +43,20 @@ def _void(lib, name, *types):
     return lambda *args: f(*[ptr(a) if isinstance(a, torch.Tensor) else a for a in args], stream())
 
 
-_p = load_cuda([str(HERE / f"{n}.cu") for n in ("pieces", "mul8", "glue", "conv1d_prefill", "gdn_prefill", "gated_rmsnorm")],
-               name="bb_prefill", extra_flags=("-lcublas",))
-mlp_pieces = _fn(_p, "mlp_pieces", P, P, I, I, *[P] * 10, R)
-mixer_pieces = _fn(_p, "mixer_pieces", P, P, I, I, I, *[P] * 17, R)
-attn_in_pieces = _fn(_p, "attn_in_pieces", P, P, I, I, I, I, *[P] * 13, R)
-attn_out_pieces = _fn(_p, "attn_out_pieces", P, P, I, I, I, P, P, P, P)
-mul8 = _fn(_p, "mul8", P, P, P, I, I, I)
-norm8 = _fn(_p, "norm8", P, P, P, P, I, R)
-norm = _void(_p, "row_norm", P, P, P, I, R)
-attn_in = _void(_p, "attn_in", P, I, P, I, P, P, P, P, P, P, I, I, I, R)
-attn_out = _void(_p, "attn_out", P, P, I, I, P, I, I, I, I)
+_g = _lib("glue.cu")
+norm = _void(_g, "row_norm", P, P, P, I, R)
+swiglu = _void(_g, "swiglu", P, I, I)
+attn_in = _void(_g, "attn_in", P, I, P, I, P, P, P, P, P, P, I, I, I, I, R)
+attn_out = _void(_g, "attn_out", P, P, I, P, I, I)
 _a = _lib("attn_step.cu")
 to8 = _void(_a, "to8", P, P, P, I, I, I)
 attn_step = _void(_a, "attn_step", P, I, *[P] * 12, I, I, R)
 advance = _void(_a, "advance", P)
 qmm_ = _fn(_lib("qmm.cu"), "qmm", I, P, P, P, I, P, P, I, I, I, I, R, P, P)
 gdn_step = _fn(_lib("gdn_step.cu"), "gdn_step", P, I, *[P] * 11, I, I, R)
+conv_pre = _fn(_lib("conv1d_prefill.cu"), "launch", P, P, P, P, P, I, I, I)
+gdn_pre = _fn(_lib("gdn_prefill.cu"), "gdn_prefill_launch", *[P] * 7, I, I, I, I, I)
+rmsnorm = _fn(_lib("gated_rmsnorm.cu"), "gated_rmsnorm_launch", P, P, P, P, I, R, I)
 
 WIDE, C, Z = 8224, 6144, 2048                  # merged row [qkv 6144 | z 2048 | a 16 | b 16]
 MAX_POS = 4096 + 256
@@ -91,32 +86,6 @@ class Q8:
         self.data, self.scale = torch.cat(data).contiguous(), torch.cat(scale).contiguous()
 
 
-class W8:
-    """A weight matrix [O, I] as 8-bit integers q with one scale r per output, fitted to typical inputs x [N, I].
-
-    - A few input channels are far larger than the rest. Channel i is divided by s[i] = sqrt(its largest value), and column i of
-      the weights multiplied by it, so that both sides use their 8 bits better.
-    - The weights are rounded one column at a time, and the columns still to come are changed so that they make up for each
-      rounding error on the inputs x (GPTQ, Frantar et al. 2022)."""
-
-    def __init__(self, w, x, block=32):
-        top = x.abs().amax(0)
-        self.s = top.clamp_min(top.max() * 1e-4).sqrt()
-        x, w = x / self.s, w.float() * self.s
-        self.r = w.abs().amax(1).clamp_min(1e-12) / 127
-        H = (x.T @ x).double()
-        H.diagonal().add_(H.diagonal().mean() * 0.01)
-        U = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True).float()
-        self.q = torch.empty(w.shape, dtype=torch.int8, device=w.device)
-        for b in range(0, w.shape[1], block):
-            e = b + block
-            now, err, u = w[:, b:e].clone(), torch.empty_like(w[:, b:e]), U[b:e, b:e]
-            for i in range(block):
-                q = (now[:, i] / self.r).round().clamp(-127, 127)
-                err[:, i] = (now[:, i] - q * self.r) / u[i, i]
-                now[:, i + 1:] -= err[:, i, None] * u[i, i + 1:]
-                self.q[:, b + i] = q
-            w[:, e:] -= err @ U[b:e, e:]
 
 
 class Backbone:
@@ -138,28 +107,22 @@ class Backbone:
                          dt=W[q + "dt_bias"].float().contiguous(), nw=W[q + "norm.weight"].float().contiguous())
             else:
                 L.update(q=W[q + "q_proj.weight"], kv=torch.cat([W[q + "k_proj.weight"], W[q + "v_proj.weight"]]), out=W[q + "o_proj.weight"],
-                         wide=torch.cat([W[q + f"{n}_proj.weight"] for n in "qkv"]), qn=one(q + "q_norm.weight"), kn=one(q + "k_norm.weight"))
+                         qkv=torch.cat([W[q + f"{n}_proj.weight"] for n in "qkv"]), qn=one(q + "q_norm.weight"), kn=one(q + "k_norm.weight"))
             pairs = torch.arange(3584, device=self.dev).view(-1, 8)          # a tile holds 8 gate rows, then the same 8 "up" rows
             L.update(gu8=Q8(L["gu"], torch.cat([pairs, pairs + 3584], 1).reshape(-1)), down8=Q8(L["down"]), out8=Q8(L["out"]),
-                     in8=Q8(L["wide"]))
+                     in8=Q8(L["wide"] if L["gdn"] else L["qkv"]))
             self.layers.append(L)
-        del self.layers[-1]["wide"]                                # its prefill computes K, V and Q apart, see prefill()
         self.head8 = Q8(self.embed)
         inv = 1.0 / (d.rope_theta ** (torch.arange(0, d.rotary_dim, 2, dtype=torch.float, device=self.dev) / d.rotary_dim))
         f = torch.arange(MAX_POS, device=self.dev, dtype=torch.float)[:, None] * inv[None]
         self.cs = torch.stack([f.cos().to(self.dt).float(), f.sin().to(self.dt).float()], -1).contiguous()    # [pos, 32, 2]
         self.bufs = {}
         l2 = torch.cuda.get_device_properties(self.dev).L2_cache_size
-        self.mix_rows = self.mlp_rows = 640 * l2 // (48 << 20)              # rows per piece, measured on an L4 (48 MB of L2 cache)
-        self.mix_group, self.mlp_group = 4, 4                              # pieces whose output projections run together, measured too
+        self.mix_rows = self.mlp_rows = max(256, l2 // (96 << 10))     # rows per piece: 512 on an L4 (48 MB), 1024 on an L40S; both measured
         self.pos = torch.zeros(2, dtype=torch.int32, device=self.dev)      # position, steps since the prefill
         self.graph, self.shape = None, None
         self.partial = torch.empty(16 * 14 * 320 * 8 * 4, device=self.dev)               # qmm.cu's scratch
         self.done = torch.zeros(64, dtype=torch.int32, device=self.dev)
-        # The first prefill reads a text the model wrote itself; each layer rounds its weights to 8 bits as the text reaches it.
-        text = torch.tensor(json.loads((HERE / "calibration.json").read_text()), device=self.dev)
-        self.prefill(text, text.shape[1])
-        self.bufs.clear()
 
     def buf(self, name, *shape, dtype=None):
         """A piece of a named work buffer that is kept between calls and only ever grows."""
@@ -175,61 +138,34 @@ class Backbone:
         return b[:n].view(shape)
 
     @staticmethod
-    @functools.lru_cache
-    def cuts(T, unit, size):
-        """Cut T steps into k pieces of about `size` steps at multiples of `unit`: k, the borders, the longest piece."""
-        k = max(1, min(T // unit, round(T / size)))
-        c = [i * T // k // unit * unit for i in range(k)] + [T]
-        return k, (ct.c_int * (k + 1))(*c), max(b - a for a, b in zip(c, c[1:]))
+    def pieces(T, B, rows):
+        """Split T time steps into pieces of about `rows` rows; the length is a multiple of 16, the last piece may be longer."""
+        n = max(16, rows // B // 16 * 16)
+        k = max(1, T // n)
+        return [(i * n, T if i == k - 1 else (i + 1) * n) for i in range(k)]
 
-    def in8(self, n, o):
-        """Work space of an 8-bit multiply of n rows: input, its row scales, o 32-bit outputs per row."""
-        return self.buf("x8", n, 1024, dtype=torch.int8), self.buf("t", n, dtype=torch.float32), self.buf("y32", n, o, dtype=torch.int32)
+    def mlp(self, L, h, x):
+        for i in range(0, h.shape[0], self.mlp_rows):
+            p = h[i:i + self.mlp_rows]
+            n = p.shape[0]
+            norm(p, L["n2"], x, n, self.d.eps)
+            gu = self.buf("wide", n, 7168)
+            torch.mm(x[:n], L["gu"].t(), out=gu)
+            swiglu(gu, n, 3584)
+            p.addmm_(gu[:, :3584], L["down"].t())
 
-    def fit(self, L, h, mlp):
-        """Round the weights of the 8-bit multiplies that come next (the MLP's or the mixer's), for inputs like the rows of h."""
-        w1 = L["n2" if mlp else "n1"]
-        x = h.float() * torch.rsqrt(h.float().square().mean(1, keepdim=True) + self.d.eps) * w1
-        if not mlp:
-            L["widep"] = W = W8(L.pop("wide"), x)
-            L["n1p"] = w1 / W.s
-            return
-        L["gup"] = W = W8(L.pop("gu"), x)
-        L["n2p"] = w1 / W.s
-        x8, t, y = self.in8(len(h), 7168)
-        norm8(h, L["n2p"], x8, t, len(h), self.d.eps)
-        mul8(x8, W.q, y, len(h), 1024, 7168)
-        y = y * t[:, None] * W.r
-        L["downp"] = D = W8(L.pop("down"), F.silu(y[:, :3584]) * y[:, 3584:])
-        W.r[3584:] /= D.s
-
-    def mlp(self, L, h):
-        if "gu" in L:
-            self.fit(L, h, True)
-        k, cut, n = self.cuts(h.shape[0], 1, self.mlp_rows)
-        m = n * self.mlp_group
-        mlp_pieces(h, cut, k, self.mlp_group, L["n2p"], L["gup"].q, L["gup"].r, L["downp"].q, L["downp"].r, *self.in8(n, 7168),
-                   self.buf("d8", m, 3584, dtype=torch.int8), self.buf("td", m, dtype=torch.float32), self.d.eps)
-
-    def mixer(self, L, h, g, B, T):
-        if "wide" in L:
-            self.fit(L, h, False)
-        k, cut, n = self.cuts(T, 16, self.mix_rows / B)
-        n *= B
-        mixer_pieces(h, cut, k, self.mix_group, B, L["n1p"], L["widep"].q, L["widep"].r, L["conv_w"], L["A"], L["dt"], L["nw"], L["out"],
-                     self.conv[g], self.S[g], *self.in8(n, WIDE), self.buf("qkv", n, C), self.buf("o", n, Z), self.buf("y", n * self.mix_group, Z),
-                     self.buf("tail", 2, B, C, 4), self.d.eps)
-
-    def attention(self, L, h, a, B, T, cap):
-        if "wide" in L:
-            self.fit(L, h, False)
-        k, cut, n = self.cuts(T, 1, self.mix_rows / B)
-        n *= B
-        Q, G = self.buf("Q", B, 8, T, 256), self.buf("G", B * T, Z)
-        attn_in_pieces(h, cut, k, B, T, cap, L["n1p"], L["widep"].q, L["widep"].r, L["qn"], L["kn"], self.cs, Q, self.K[a], self.V[a], G,
-                       *self.in8(n, 5120), self.d.eps)
-        o = F.scaled_dot_product_attention(Q, self.K[a, :, :, :T], self.V[a, :, :, :T], is_causal=True, enable_gqa=True, scale=0.0625)
-        attn_out_pieces(h, cut, k, B, T, o.contiguous(), G, L["out"], self.buf("y", n, Z))
+    def mixer(self, L, h, x, g, B, T):
+        eps, state = self.d.eps, None
+        for k, (t0, t1) in enumerate(self.pieces(T, B, self.mix_rows)):
+            p, n = h[t0 * B:t1 * B], (t1 - t0) * B
+            wide, qkv, o, y = self.buf("wide", n, WIDE), self.buf("qkv", n, C), self.buf("o", n, Z), self.buf("y", n, Z)
+            norm(p, L["n1"], x, n, eps)
+            torch.mm(x[:n], L["wide"].t(), out=wide)
+            last, state = state, (self.conv[g] if t1 == T else self.buf(f"tail{k % 2}", B, C, 4))
+            conv_pre(wide, L["conv_w"], qkv, state, last, B, t1 - t0, WIDE)
+            gdn_pre(qkv, wide[:, C + Z:], wide[:, C + Z + 16:], L["A"], L["dt"], self.S[g], o, B, t1 - t0, 16, WIDE, k > 0)
+            rmsnorm(o, wide[:, C:], L["nw"], y, n * 16, eps, WIDE)
+            p.addmm_(y, L["out"].t())
 
     # ---------------------------------------------------------------- prefill
     @torch.no_grad()
@@ -244,30 +180,36 @@ class Backbone:
         self.S = self.buf("S", len(d.gdn_layers), B, 16, 128, 128, dtype=torch.float32)
         h = self.buf("h", N, 1024)
         torch.index_select(self.embed, 0, input_ids.t().reshape(-1), out=h)
+        x = self.buf("x", N, 1024)
         g = a = 0
-        for L in self.layers[:-1]:
+        for i, L in enumerate(self.layers):
+            last = i == d.n_layers - 1
             if L["gdn"]:
-                self.mixer(L, h, g, B, T)
+                self.mixer(L, h, x, g, B, T)
                 g += 1
-            else:
-                self.attention(L, h, a, B, T, cap)
+                self.mlp(L, h, x)
+                continue
+            norm(h, L["n1"], x, N, d.eps)
+            if not last:
+                wide, Q = self.buf("wide", N, 5120), self.buf("Q", B, 8, T, 256)
+                torch.mm(x, L["qkv"].t(), out=wide)
+                attn_in(wide, 5120, wide[:, 4096:], 5120, L["qn"], L["kn"], self.cs, Q, self.K[a], self.V[a], B, T, cap, 0, d.eps)
+                o = F.scaled_dot_product_attention(Q, self.K[a, :, :, :T], self.V[a, :, :, :T], is_causal=True, enable_gqa=True, scale=0.0625)
+                y = self.buf("y", N, 2048)
+                attn_out(o.contiguous(), wide, 5120, y, B, T)
                 a += 1
-            self.mlp(L, h)
-        # the last layer: only the last position goes on from here
-        L, x, kv = self.layers[-1], self.buf("x", N, 1024), self.buf("kv", N, 1024)
-        q1, Q, y = self.buf("q1", B, 4096), self.buf("Q", B, 8, 1, 256), self.buf("y", B, Z)
-        norm(h, L["n1"], x, N, d.eps)
-        torch.mm(x, L["kv"].t(), out=kv)
-        torch.mm(x[N - B:], L["q"].t(), out=q1)
-        attn_in(None, 0, kv, 1024, L["qn"], L["kn"], self.cs, None, self.K[a], self.V[a], B, T, cap, d.eps)
-        attn_in(q1, 4096, None, 0, L["qn"], L["kn"], self.cs[T - 1:], Q, None, None, B, 1, 1, d.eps)
-        o = F.scaled_dot_product_attention(Q, self.K[a, :, :, :T], self.V[a, :, :, :T], enable_gqa=True, scale=0.0625)
-        attn_out(o.contiguous(), q1[:, 256:], 4096, 512, y, B, B, 1, 0)
-        h = h[N - B:]
-        h.addmm_(y, L["out"].t())
-        gu = self.buf("gu", B, 3584)                                # few rows: the decode's multiply is as fast and more exact
-        self.qmm(SWIGLU, L["gu8"], h, 1024, L["n2"], gu, 3584, B, d.eps)
-        self.qmm(RESIDUAL, L["down8"], gu, 3584, None, h, 1024, B, d.eps)
+            else:                                                   # only the last position goes on from here
+                kv, q1, Q = self.buf("wide", N, 1024), self.buf("q1", B, 4096), self.buf("Q", B, 8, 1, 256)
+                torch.mm(x, L["kv"].t(), out=kv)
+                torch.mm(x[N - B:], L["q"].t(), out=q1)
+                attn_in(None, 0, kv, 1024, L["qn"], L["kn"], self.cs, None, self.K[a], self.V[a], B, T, cap, 0, d.eps)
+                attn_in(q1, 4096, None, 0, L["qn"], L["kn"], self.cs[T - 1:], Q, None, None, B, 1, 1, 0, d.eps)
+                o = F.scaled_dot_product_attention(Q, self.K[a, :, :, :T], self.V[a, :, :, :T], enable_gqa=True, scale=0.0625)
+                y = self.buf("y", B, 2048)
+                attn_out(o.contiguous(), q1, 4096, y, B, 1)
+                h, x = h[N - B:], x[:B]
+            h.addmm_(y, L["out"].t())
+            self.mlp(L, h, x)
         if max_len > T:
             self.start_decode(B, T, cap)
         out = self.buf("logits", B, d.vocab, dtype=torch.half)

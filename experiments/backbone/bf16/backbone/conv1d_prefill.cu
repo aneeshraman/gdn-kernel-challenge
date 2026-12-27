@@ -1,4 +1,3 @@
-// conv1d_prefill for the full model: the input comes straight from an 8-bit multiply (mul8.cu), x = X * scale[token] * R[channel].
 #include <cuda_bf16.h>
 #include <stdint.h>
 
@@ -10,7 +9,7 @@ constexpr int BLOCK = 256;
 constexpr int C_BLOCKS = C / (2 * BLOCK);  // 12 blocks across 6144 channels
 
 __global__ void __launch_bounds__(BLOCK) conv1d_prefill_bf16_k(
-    const int* __restrict__ X, const float* __restrict__ scale, const float* __restrict__ R,
+    const H* __restrict__ X,
     const H* __restrict__ W,
     H* __restrict__ Y,
     H* __restrict__ S,
@@ -23,21 +22,16 @@ __global__ void __launch_bounds__(BLOCK) conv1d_prefill_bf16_k(
     const int c0 = (blk_c * BLOCK + (int)threadIdx.x) * 2;
     const int b = (int)blockIdx.y;
 
-    const int* x = X + (long long)b * stride + c0;
-    const float2 rc = *reinterpret_cast<const float2*>(R + c0);
+    const H* x = X + (long long)b * stride + c0;
     H* y = Y + (long long)b * C + c0;
 
     float2 v[7];
     #pragma unroll
     for (int j = 0; j < 7; ++j) {
         const int tt = t0 + j - 3;
-        v[j] = make_float2(0.f, 0.f);
-        if (tt >= 0 && tt < T) {
-            const long long row = (long long)tt * B;
-            const int2 i = *reinterpret_cast<const int2*>(x + row * stride);
-            const float s = scale[row + b];
-            v[j] = make_float2(i.x * (s * rc.x), i.y * (s * rc.y));
-        }
+        v[j] = (tt >= 0 && tt < T)
+            ? __bfloat1622float2(__ldg(reinterpret_cast<const H2*>(x + (long long)tt * B * stride)))
+            : make_float2(0.f, 0.f);
         if (P && tt < 0) {
             const H* p = P + (long long)b * C * 4 + (long long)c0 * 4 + 4 + tt;
             v[j] = make_float2(float(p[0]), float(p[4]));
@@ -75,18 +69,19 @@ __global__ void __launch_bounds__(BLOCK) conv1d_prefill_bf16_k(
             const int tt = t0 + r;
             if (tt >= T - 4 && tt < T) {
                 const int j = tt - (T - 4);
-                s[j] = H(v[r + 3].x);
-                s[4 + j] = H(v[r + 3].y);
+                const H2 hx = *reinterpret_cast<const H2*>(x + (long long)tt * B * stride);
+                s[j] = __low2bfloat16(hx);
+                s[4 + j] = __high2bfloat16(hx);
             }
         }
     }
 }
 
-extern "C" int launch(const void* x, const void* scale, const void* r, const void* w, void* y, void* s, const void* p, int B, int T, int stride, cudaStream_t stream) {
+extern "C" int launch(const void* x, const void* w, void* y, void* s, const void* p, int B, int T, int stride, cudaStream_t stream) {
     if (B <= 0 || T <= 0) return 0;
     const int n_t_tiles = (T + 3) / 4;
     conv1d_prefill_bf16_k<<<dim3(n_t_tiles * C_BLOCKS, B), BLOCK, 0, stream>>>(
-        static_cast<const int*>(x), static_cast<const float*>(scale), static_cast<const float*>(r),
+        static_cast<const H*>(x),
         static_cast<const H*>(w),
         static_cast<H*>(y),
         static_cast<H*>(s),
