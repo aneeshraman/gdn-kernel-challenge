@@ -26,6 +26,7 @@ for i, L in enumerate(base.layers):
 kind[id(base.embed)] = "head"
 cur = dict(cfg=None, decode=False, calib=None)
 cache = {}
+spike_stat = []
 
 # ---- number formats
 def fp8(x, top):                                # e4m3 with one scale for the whole tensor; `top` maps to 448, the largest value
@@ -109,10 +110,27 @@ V = {
     "i8 mlp + state8": NOW | dict(pre=dict(mlp="int8 .5 gptq"), s=8),
     "i8 mlp+in + w6": NOW | dict(pre=dict([("mlp", "int8 .5 gptq"), ("in", "int8 .5 gptq")]), w=6),
     "i8 mlp+in + state8": NOW | dict(pre=dict([("mlp", "int8 .5 gptq"), ("in", "int8 .5 gptq")]), s=8),
+    "gin plain": NOW | dict(pre=dict(gin="int8 0")), "gu plain": NOW | dict(pre=dict(gu="int8 0")), "down plain": NOW | dict(pre=dict(down="int8 0")),
+    "gin+gu plain": NOW | dict(pre=dict(gin="int8 0", gu="int8 0")),
+    "down x only": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 0 xonly")),
+    "down eq.5": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 .5")),
+    "down eq.75": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 .75")),
+    "down eq1": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 1")),
+    "down eq.5 gptq": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 .5 gptq")),
+    "down spikes4": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 0 spikes4")),
+    "down spikes8": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 0 spikes8")),
+    "down spikes16": NOW | dict(pre=dict(gin="int8 0", gu="int8 0", down="int8 0 spikes16")),
+    "all spikes8": NOW | dict(pre=dict(gin="int8 0 spikes8", gu="int8 0 spikes8", down="int8 0 spikes8")),
+    "gin+mlp plain": NOW | dict(pre=dict([("gin", "int8 0"), ("mlp", "int8 0")])),                       # GDN input projections and MLPs
+    "gin+mlp eq": NOW | dict(pre=dict([("gin", "int8 .5"), ("mlp", "int8 .5")])),
+    "gin+mlp gptq": NOW | dict(pre=dict([("gin", "int8 0 gptq"), ("mlp", "int8 0 gptq")])),
+    "gin+mlp eq gptq": NOW | dict(pre=dict([("gin", "int8 .5 gptq"), ("mlp", "int8 .5 gptq")])),
     "fp8 gptq + w6": NOW | dict(pre=dict(mlp="fp8 gptq", mix="fp8 gptq"), w=6),
     "fp8 gptq + state8": NOW | dict(pre=dict(mlp="fp8 gptq", mix="fp8 gptq"), s=8),
     "fp8 gptq + w6 + state8": NOW | dict(pre=dict(mlp="fp8 gptq", mix="fp8 gptq"), w=6, s=8),
 }
+V |= {f"only {i}": NOW | dict(pre=dict([("in", "int8 .5 gptq"), ("mlp", "int8 .5 gptq")]), only=i) for i in range(24)}      # one layer in 8 bits
+V |= {f"only {k}": NOW | dict(pre={k: "int8 .5 gptq"}) for k in ("in", "gu", "down")}
 V = {k: V[k] for k in sys.argv[sys.argv.index("--vars") + 1].split(",")}
 stats = {}                                      # input name -> [largest |x| per channel, X^T X, tokens]
 
@@ -130,9 +148,19 @@ def prefill_mul(x, w, how):
         wq = cached((id(w), how), lambda: gptq(w, H, "fp8") if "gptq" in p else fp8(w, w.abs().max().float()))
         return TF.linear(fp8(x, amax.max() * 2), wq)
     s = cached((group_of[id(w)], p[1]), lambda: amax.clamp_min(amax.max() * 1e-4) ** float(p[1]))
-    wq = cached((id(w), how), lambda: gptq(w * s, H / s / s[:, None], "i8row") if "gptq" in p else ints(w * s, 8, 0))
+    wq = w.float() * s if "xonly" in p else \
+        cached((id(w), how), lambda: gptq(w * s, H / s / s[:, None], "i8row") if "gptq" in p else ints(w * s, 8, 0))
     y = x.float() / s
-    t = y.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127
+    top = y.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    sp = [int(k[6:]) for k in p if k.startswith("spikes")]
+    if sp:                                          # up to so many numbers per row stay exact, if the rest then fits a finer scale
+        a, best = y.abs(), top
+        for f in (2, 4, 8):
+            best = torch.where((a > top / f).sum(-1, keepdim=True) <= sp[0], top / f, best)
+        spike_stat.append((top / best).mean())
+        z = y.clamp(-best, best)
+        return TF.linear((z / (best / 127)).round() * (best / 127) + (y - z), wq)
+    t = top / 127
     return TF.linear((y / t).round() * t, wq)
 
 
@@ -157,7 +185,10 @@ class Shim:
             f = (lambda: ints(w, 8, 32).to(w.dtype)) if b == 8 else lambda: gptq(w, stats[group_of[id(w)]][1], ("i", b)).to(w.dtype)
             return TF.linear(x, cached((id(w), b), f))
         g = {"o": "out"}.get(group_of[id(w)][1], group_of[id(w)][1])
-        how = c["pre"].get(k) or c["pre"].get(g)
+        gdn = base.layers[group_of[id(w)][0]]["type"] == "linear_attention"
+        how = c["pre"].get(k) or c["pre"].get(g) or (c["pre"].get("gin") if g == "in" and gdn else None)
+        if how and c.get("only", group_of[id(w)][0]) != group_of[id(w)][0]:
+            how = None
         return prefill_mul(x, w, how).to(x.dtype) if how else TF.linear(x, w)
 
     @staticmethod
@@ -207,6 +238,8 @@ held = [t for i, t in enumerate(texts) if i % 4]
 big = make_test_set(held, [(32, 256, 48), (32, 512, 48), (32, 64, 48), (4, 3000, 48)], seed=5)["batches"] + \
     make_test_set(prose, [(32, 256, 48), (32, 512, 48), (32, 64, 48)], seed=6)["batches"]
 sets += [(torch.tensor(b["prompt"], device="cuda"), torch.tensor(b["continuation"], device="cuda")) for b in big]
+if "--short" in sys.argv:                       # a quarter of the steps
+    sets = [(p, c[:, :max(4, c.shape[1] // 4)]) for p, c in sets]
 stat = {n: [0, 0, 0.0, 0, 0] for n in V}
 t0 = time.time()
 with torch.no_grad():
@@ -237,5 +270,7 @@ with torch.no_grad():
 print(f"tests {time.time() - t0:.0f} s")
 for n, (p, miss, kl, pp, pm) in stat.items():
     print(f"RESULT {n:18} agreement {1 - int(miss) / p:.4f}  ({int(miss)} of {p} differ; first token {int(pm)} of {pp})  KL {float(kl) / p:.1e}")
+if spike_stat:
+    print(f"spikes make the scale {float(torch.stack(spike_stat).mean()):.2f}x finer on average")
 if "--out" in sys.argv:
     open(sys.argv[sys.argv.index("--out") + 1], "w").write("{}")
