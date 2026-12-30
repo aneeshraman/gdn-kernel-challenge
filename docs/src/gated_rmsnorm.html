@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>gated_rmsnorm</title>
+<link rel="stylesheet" href="style.css">
+
+<div class="top"><span>Gated DeltaNet Kernel Challenge, IICPC Winter AI Hackathon 2026</span><span>Aneesh Raman</span></div>
+<h1>gated_rmsnorm</h1>
+<p class="idea">Each row is loaded once. The threads that hold it add up its squares between them, then write the result from the same registers.</p>
+
+<table>
+<tr><th>Size (rows of 128)<th>Baseline<th>This kernel<th>Speedup<th>Moving the data alone
+<tr><td>1,048,576<td>37.66 ms<td class="us">3.434 ms<td class="us">11.0×<td>3.43 ms
+<tr><td>1,024<td>0.041 ms<td class="us">0.0092 ms<td class="us">4.5×<td>0.0033 ms
+</table>
+<p class="note">NVIDIA L4, the organizers' evaluator, scored sizes. The last column is the size of all inputs and outputs divided by about 235 GB/s,
+roughly what a simple copy kernel gets from the L4's memory.</p>
+
+<figure>
+<svg viewBox="0 0 180 37.4" font-size="2.75">
+<text x="0" y="6.8">One row of 128 numbers</text><text x="0" y="10.6" fill="#555">on 8 threads, 16 numbers each</text>
+<g fill="#cce3fd" id="t"><rect x="62" y="3" width="13.4" height="8" rx="1"/><rect x="76" y="3" width="13.4" height="8" rx="1"/><rect x="90" y="3" width="13.4" height="8" rx="1"/><rect x="104" y="3" width="13.4" height="8" rx="1"/><rect x="118" y="3" width="13.4" height="8" rx="1"/><rect x="132" y="3" width="13.4" height="8" rx="1"/><rect x="146" y="3" width="13.4" height="8" rx="1"/><rect x="160" y="3" width="13.4" height="8" rx="1"/></g>
+<g text-anchor="middle"><text x="68.7" y="8">0</text><text x="82.7" y="8">1</text><text x="96.7" y="8">2</text><text x="110.7" y="8">3</text><text x="124.7" y="8">4</text><text x="138.7" y="8">5</text><text x="152.7" y="8">6</text><text x="166.7" y="8">7</text></g>
+<g stroke="#9dc8f7" stroke-width=".45"><path d="M68.7 12L124.7 18M82.7 12L138.7 18M96.7 12L152.7 18M110.7 12L166.7 18M124.7 12L68.7 18M138.7 12L82.7 18M152.7 12L96.7 18M166.7 12L110.7 18"/>
+<path d="M68.7 20L96.7 26M82.7 20L110.7 26M96.7 20L68.7 26M110.7 20L82.7 26M124.7 20L152.7 26M138.7 20L166.7 26M152.7 20L124.7 26M166.7 20L138.7 26"/>
+<path d="M68.7 28L82.7 34M82.7 28L68.7 34M96.7 28L110.7 34M110.7 28L96.7 34M124.7 28L138.7 34M138.7 28L124.7 34M152.7 28L166.7 34M166.7 28L152.7 34"/>
+<path d="M68.7 12V34M82.7 12V34M96.7 12V34M110.7 12V34M124.7 12V34M138.7 12V34M152.7 12V34M166.7 12V34"/></g>
+<g fill="#257de0"><circle cx="68.7" cy="19" r="1.1"/><circle cx="82.7" cy="19" r="1.1"/><circle cx="96.7" cy="19" r="1.1"/><circle cx="110.7" cy="19" r="1.1"/><circle cx="124.7" cy="19" r="1.1"/><circle cx="138.7" cy="19" r="1.1"/><circle cx="152.7" cy="19" r="1.1"/><circle cx="166.7" cy="19" r="1.1"/>
+<circle cx="68.7" cy="27" r="1.1"/><circle cx="82.7" cy="27" r="1.1"/><circle cx="96.7" cy="27" r="1.1"/><circle cx="110.7" cy="27" r="1.1"/><circle cx="124.7" cy="27" r="1.1"/><circle cx="138.7" cy="27" r="1.1"/><circle cx="152.7" cy="27" r="1.1"/><circle cx="166.7" cy="27" r="1.1"/>
+<circle cx="68.7" cy="34.6" r="1.1"/><circle cx="82.7" cy="34.6" r="1.1"/><circle cx="96.7" cy="34.6" r="1.1"/><circle cx="110.7" cy="34.6" r="1.1"/><circle cx="124.7" cy="34.6" r="1.1"/><circle cx="138.7" cy="34.6" r="1.1"/><circle cx="152.7" cy="34.6" r="1.1"/><circle cx="166.7" cy="34.6" r="1.1"/></g>
+<text x="0" y="20">add the sum of the thread 4 away</text><text x="0" y="28">add the sum of the thread 2 away</text><text x="0" y="35.6">add the neighbour's: now all have the total</text>
+</svg>
+</figure>
+
+<div class="cols">
+<section>
+<h2>What it computes</h2>
+<p>A row x of 128 numbers is divided by its root mean square, then multiplied by 128 learned weights w and by the SiLU of a second row z, the gate:</p>
+<p class="eq">y = w · x / √(mean(x²) + ε) · SiLU(z)</p>
+<p>Any number of rows works. A row always has 128 numbers.</p>
+</section>
+<section>
+<h2>How the work is divided</h2>
+<p>One launch does everything. Each thread adds up the squares of its part of the row. A few exchanges between the threads (warp shuffles) then
+give all of them the total. There are two layouts, chosen by the number of rows:</p>
+<table>
+<tr><th><th>16,384 or more<th>fewer
+<tr><td>Numbers per thread<td>16<td>4
+<tr><td>Threads per row<td>8<td>32
+<tr><td>Exchanges per row<td>3<td>5
+<tr><td>Rows per block<td>16<td>8
+<tr><td>Threads per block<td>128<td>256
+</table>
+</section>
+<section>
+<h2>Why two layouts</h2>
+<p>Large inputs are limited by memory speed, so few threads with wide loads are best. Small ones are limited by how soon a single block
+finishes, so each thread gets less to do.</p>
+</section>
+<section>
+<h2>How the data moves</h2>
+<ul>
+<li>x and z are each read once and stay in registers until y is written. Shared memory isn't needed.</li>
+<li>The large layout loads and stores 16 bytes at a time, the small one 8.</li>
+<li>All math is in fp32, and each output is rounded to bf16 once.</li>
+<li>The weights are only 512 bytes, so they stay in the cache.</li>
+<li>If the rows don't fill the last block, its spare threads work on a copy of the last row and write nothing. The exchanges need every thread of
+a warp to take part.</li>
+</ul>
+</section>
+</div>
+
+<section>
+<h2>What limits it, and how I know it is correct</h2>
+<p>With 1,048,576 rows, x, z and y are 805 MB, and moving them takes all of the 3.43 ms. With 1,024 rows, most of the time is the fixed cost of
+starting a kernel and waiting for its first loads. At both sizes, a kernel that makes the same loads and stores without any math takes just as long
+on the L4, so there is nothing left to save.</p>
+<p>It passes all of the organizers' checks on the L4, which cover odd sizes, the scored sizes and real inputs from the model. The largest error is 0.13% of the largest output (the limit is 2%).</p>
+</section>
+<section>
+<h2>What is mine and what is not</h2>
+<p>The layout for small inputs, with one warp per row, is the one in the organizers' example kernel (<code>examples/cuda_rmsnorm</code>). The layout for
+large inputs and the choice between the two are this kernel's own. It uses no library, and was written for this hackathon with Claude Code as an
+AI assistant.</p>
+</section>
+</html>

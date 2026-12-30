@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>conv1d_decode</title>
+<link rel="stylesheet" href="style.css">
+
+<div class="top"><span>Gated DeltaNet Kernel Challenge, IICPC Winter AI Hackathon 2026</span><span>Aneesh Raman</span></div>
+<h1>conv1d_decode</h1>
+<p class="idea">A channel's last 4 inputs fit in one 64-bit word, so adding a new input is just a shift.</p>
+
+<table>
+<tr><th>Size (sequences)<th>Baseline<th>This kernel<th>Speedup<th>Moving the data alone
+<tr><td>512<td>1.561 ms<td class="us">0.280 ms<td class="us">5.6×<td>0.268 ms
+<tr><td>64<td>0.133 ms<td class="us">0.036 ms<td class="us">3.7×<td>0.033 ms
+</table>
+<p class="note">NVIDIA L4, the organizers' evaluator, scored sizes. The last column is the size of everything read and written divided by about 235 GB/s,
+roughly what a simple copy kernel gets from the L4's memory.</p>
+
+<figure>
+<svg viewBox="0 0 180 27" font-size="2.75">
+<g fill="#555"><text x="0" y="3">One channel's window: 4 × 16 bits = 64 bits</text><text x="112" y="3">The window for the new token</text></g>
+<g fill="#cce3fd"><rect x="16" y="6" width="15.4" height="9" rx="1"/><rect x="32" y="6" width="15.4" height="9" rx="1"/><rect x="48" y="6" width="15.4" height="9" rx="1"/>
+<rect x="112" y="6" width="15.4" height="9" rx="1"/><rect x="128" y="6" width="15.4" height="9" rx="1"/><rect x="144" y="6" width="15.4" height="9" rx="1"/></g>
+<rect x="0" y="6" width="15.4" height="9" rx="1" fill="#efefef"/><rect x="160" y="6" width="15.4" height="9" rx="1" fill="#257de0"/>
+<g text-anchor="middle"><text x="7.7" y="11.5" fill="#777">t−4</text><text x="23.7" y="11.5">t−3</text><text x="39.7" y="11.5">t−2</text><text x="55.7" y="11.5">t−1</text>
+<text x="119.7" y="11.5">t−3</text><text x="135.7" y="11.5">t−2</text><text x="151.7" y="11.5">t−1</text><text x="167.7" y="11.5" fill="#fff">t</text>
+<text x="87.5" y="8.6">shift by 16 bits,</text><text x="87.5" y="16">add the new input</text></g>
+<g stroke="#1757ac" stroke-width=".7" fill="none"><path d="M67.5 10.8H106"/><path d="M103.6 9L106.4 10.8L103.6 12.6"/></g>
+<text x="0" y="19.5" fill="#777">dropped</text>
+<text x="112" y="21">× the channel's 4 weights, add up, SiLU → output</text><text x="112" y="25.4" fill="#555">and the same word is written back</text>
+</svg>
+</figure>
+
+<div class="cols">
+<section>
+<h2>What it computes</h2>
+<p>Each channel keeps a window of its last 4 inputs. For one new token per sequence, the kernel drops the oldest input, adds the new one, and
+returns the SiLU of the window times the channel's 4 weights. The window is updated in place.</p>
+<p>Any batch size works, and any number of channels that is a multiple of 256. The model has 6,144.</p>
+</section>
+<section>
+<h2>How the work is divided</h2>
+<p>One launch does the shift, the filter and the SiLU. A block has 128 threads, and each thread takes 2 neighbouring channels, so a sequence needs
+24 blocks and the grid is 24 × batch size. The threads never have to wait for each other.</p>
+</section>
+<section>
+<h2>How the data moves</h2>
+<ul>
+<li>A thread loads the windows of its 2 channels with one 16-byte read. A few 32-bit shifts drop the oldest input and put the new one
+in.</li>
+<li>The new window is written back from the same registers that the filter uses. So every window crosses main memory once in each direction.</li>
+<li>The weights have the same layout as the windows. They are only 49 KB in total, so they stay in the cache.</li>
+<li>A bf16 number is the top half of an fp32 number, so converting it takes a single shift or mask.</li>
+<li>All math is in fp32, and each output is rounded to bf16 once. Shared memory isn't needed.</li>
+</ul>
+</section>
+</div>
+
+<section>
+<h2>What limits it, and how I know it is correct</h2>
+<p>With 512 sequences the kernel moves 63 MB, and four fifths of that is the windows, read and written back. This takes 0.268 of the 0.280 ms, so
+the L4's memory sets the speed. The interface fixes the size of the windows, so there is little left to save.</p>
+<p>It passes all of the organizers' checks on the L4, which cover odd sizes, the scored sizes and real inputs from the model. The largest error is 0.08% of the largest output (the limit is 2%), and the windows match exactly.</p>
+</section>
+<section>
+<h2>What is mine and what is not</h2>
+<p>The kernel uses no library and no existing code. The organizers' Triton example also shifts and filters in one pass; handling the window as one
+64-bit word is this kernel's own idea. It was written for this hackathon with Claude Code as an AI assistant.</p>
+</section>
+</html>

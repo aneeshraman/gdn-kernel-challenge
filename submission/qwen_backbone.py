@@ -5,7 +5,7 @@
 - The last layer computes only what the next-token logits need: K and V for every position, the rest for the last one.
 - Rows are time-major (token, sequence), and each layer of a prefill runs through the prompt in pieces of time whose
   intermediate results fit in the L2 cache. The delta rule and the convolution carry their state from piece to piece.
-- Nine tenths of the prefill's multiplications run in 8 bits, at twice the rate of bf16 (mul8.cu): the input projections and
+- Nine tenths of the prefill's multiplications with the weights run in 8 bits, at twice the rate of bf16 (mul8.cu): the input projections and
   the MLPs of all layers but the last. The kernels around them scale the numbers while loading and storing them.
 - Decode steps run as a CUDA graph over fixed buffers. They are limited by memory speed, so they move fewer bytes: weights
   and attention caches in 8 bits (qmm.cu, attn_step.cu), and a Gated DeltaNet state written once in 16 steps (gdn_step.cu).

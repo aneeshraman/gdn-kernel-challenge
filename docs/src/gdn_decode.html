@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>gdn_decode</title>
+<link rel="stylesheet" href="style.css">
+
+<div class="top"><span>Gated DeltaNet Kernel Challenge, IICPC Winter AI Hackathon 2026</span><span>Aneesh Raman</span></div>
+<h1>gdn_decode</h1>
+<p class="idea">The rule reads the state before and after changing it. A little algebra turns both into one pass over the old state, so main memory is
+read once and written once.</p>
+
+<table>
+<tr><th>Size (sequences)<th>Baseline<th>This kernel<th>Speedup<th>Moving the data alone
+<tr><td>512<td>22.78 ms<td class="us">4.686 ms<td class="us">4.9×<td>4.60 ms
+<tr><td>64<td>2.782 ms<td class="us">0.592 ms<td class="us">4.7×<td>0.576 ms
+</table>
+<p class="note">NVIDIA L4, the organizers' evaluator, scored sizes. The last column is the size of everything read and written divided by about 235 GB/s,
+roughly what a simple copy kernel gets from the L4's memory.</p>
+
+<figure>
+<svg viewBox="0 0 180 34" font-size="2.75">
+<text x="36" y="3" fill="#555">Blue steps go through the whole state S.</text>
+<text x="0" y="11">The rule, step by step</text><text x="0" y="24">This kernel</text>
+<g fill="#257de0"><rect x="36" y="5.5" width="35.4" height="9" rx="1"/><rect x="72" y="5.5" width="35.4" height="9" rx="1"/><rect x="108" y="5.5" width="35.4" height="9" rx="1"/><rect x="144" y="5.5" width="35.4" height="9" rx="1"/>
+<rect x="36" y="18.5" width="61.4" height="9" rx="1"/><rect x="118" y="18.5" width="61.4" height="9" rx="1"/></g>
+<rect x="98" y="18.5" width="19.4" height="9" rx="1" fill="#cce3fd"/>
+<g text-anchor="middle" fill="#fff"><text x="53.7" y="11">fade: S ← d S</text>
+<text x="89.7" y="11">δ = β (v − S<tspan dy="-1" font-size="2">T</tspan><tspan dy="1">k)</tspan></text>
+<text x="125.7" y="11">write: S ← S + k δ<tspan dy="-1" font-size="2">T</tspan></text>
+<text x="161.7" y="11">o = S<tspan dy="-1" font-size="2">T</tspan><tspan dy="1">q / √128</tspan></text>
+<text x="66.7" y="24">S<tspan dy="-1" font-size="2">T</tspan><tspan dy="1">k and S</tspan><tspan dy="-1" font-size="2">T</tspan><tspan dy="1">q, both from the old S</tspan></text>
+<text x="148.7" y="24">S ← d S + k δ<tspan dy="-1" font-size="2">T</tspan></text></g>
+<text x="107.7" y="24" text-anchor="middle">δ and o</text>
+<g text-anchor="middle" fill="#555"><text x="66.7" y="31.6">S comes from main memory</text><text x="148.7" y="31.6">old S from the L2 cache, new S to main memory</text></g>
+</svg>
+</figure>
+
+<div class="cols">
+<section>
+<h2>What it computes</h2>
+<p>Each of a sequence's 16 heads has a memory, the state S (128 × 128). For a new token, the memory fades by a factor d. What it returns for
+the token's key k is then corrected towards its value v, with strength β. The output o is what it now returns for the query q. The factors d and β
+come from two gate inputs, and k and q are first scaled to length 1.</p>
+<p>Any batch size and number of heads work. The state is updated in place, and its size is fixed at 128 × 128.</p>
+</section>
+<section>
+<h2>One pass instead of several</h2>
+<p>The output needs the new state, but that is only the old one plus a known change:</p>
+<p class="eq">(S<sub>new</sub>)<sup>T</sup>q = d · (S<sub>old</sub>)<sup>T</sup>q + (k·q) δ</p>
+<p>So both reads use the old state, in the same loop. The lengths of k and q are only known when that loop ends. It therefore uses the unscaled
+vectors, and the sums are divided by the lengths afterwards.</p>
+</section>
+<section>
+<h2>How the work is divided</h2>
+<p>There is one block per head, so the grid is 16 × batch size. A block has 4 warps of 32 threads. Each warp takes 32 rows of S, and each thread
+takes 4 neighbouring columns.</p>
+<ul>
+<li>Read loop: each thread adds up S<sup>T</sup>k and S<sup>T</sup>q for its part. The 4 warps then combine their sums in shared memory.</li>
+<li>One warp writes the output.</li>
+<li>Write loop: each thread fades its part of S and adds <span class="m">k δ<sup>T</sup></span>.</li>
+</ul>
+</section>
+<section>
+<h2>How the data moves</h2>
+<ul>
+<li>A thread's 4 columns are one 16-byte load or store.</li>
+<li>The write loop needs the old numbers again. By then the head's 64 KB are in the L2 cache, so this costs no main-memory traffic.</li>
+<li>Shared memory only holds k, q and the partial sums.</li>
+<li>S and all math are in fp32. Only the output is rounded to bf16, once.</li>
+</ul>
+</section>
+</div>
+
+<section>
+<h2>What limits it, and how I know it is correct</h2>
+<p>With 512 sequences, S alone is 537 MB, and it has to be read and written back. Together with the inputs and outputs that takes 4.60 of the 4.69 ms,
+so the L4's memory sets the speed. The interface fixes the size and precision of S, so only about 2% is left to gain.</p>
+<p>It passes all of the organizers' checks on the L4, which cover odd sizes, the scored sizes and real inputs from the model. Relative to the largest value, the largest error is 0.16% in the output (the limit is 2%) and
+0.00002% in the state (the limit is 0.2%).</p>
+</section>
+<section>
+<h2>What is mine and what is not</h2>
+<p>The update rule is the model's own (Gated Delta Networks, Yang et al., 2024). The kernel uses no library and no existing code. It was written for this
+hackathon with Claude Code as an AI assistant.</p>
+</section>
+</html>

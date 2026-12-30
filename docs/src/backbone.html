@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>backbone</title>
+<link rel="stylesheet" href="style.css">
+
+<div class="top"><span>Gated DeltaNet Kernel Challenge, IICPC Winter AI Hackathon 2026</span><span>Aneesh Raman</span></div>
+<h1>backbone</h1>
+<p class="idea">The full Qwen3.5-0.8B model, mostly in 8 bits. Prefill is limited by multiplying, which the L4 then does twice as fast. Decoding is limited by reading
+the weights, which then take about half the bytes.</p>
+
+<table>
+<tr><th>Timed scenario<th>Baseline<th>This model<th>Speedup
+<tr><td>Prefill, 1 prompt × 4,096 tokens<td>621.6 ms<td class="us">75.7 ms<td class="us">8.2×
+<tr><td>Prefill, 8 × 512<td>574.2 ms<td class="us">72.6 ms<td class="us">7.9×
+<tr><td>Prefill, 8 × 4,096<td>5,111.7 ms<td class="us">679.7 ms<td class="us">7.5×
+<tr><td>Decode step, 1 sequence, after 4,096 tokens<td>42.06 ms<td class="us">4.00 ms<td class="us">10.5×
+<tr><td>Decode step, 64 sequences, after 1,024 tokens<td>67.42 ms<td class="us">11.80 ms<td class="us">5.7×
+</table>
+<p class="note">NVIDIA L4, the organizers' evaluator, scored sizes. The geometric mean of the speedups is 7.8×. The model takes up to 64 prompts of up to 4,096
+tokens, and 256 decode steps after them.</p>
+
+<figure>
+<svg viewBox="0 0 180 27" font-size="2.75">
+<text x="0" y="3" font-weight="bold">Share of the GPU's time on the L4</text>
+<g><rect x="58" y=".8" width="2.6" height="2.6" rx=".5" fill="#257de0"/><text x="62" y="3">multiplying by the weights</text><rect x="99" y=".8" width="2.6" height="2.6" rx=".5" fill="#f47230"/><text x="103" y="3">Gated DeltaNet kernels</text>
+<rect x="137" y=".8" width="2.6" height="2.6" rx=".5" fill="#00b894"/><text x="141" y="3">attention</text><rect x="158" y=".8" width="2.6" height="2.6" rx=".5" fill="#c2c2c2"/><text x="162" y="3">the rest</text></g>
+<text x="0" y="9.7">Prefill, 8 × 4,096</text><text x="0" y="16.7">Decode, 1 sequence</text><text x="0" y="23.7">Decode, 64 sequences</text>
+<g fill="#257de0"><rect x="36" y="6" width="84.1" height="5.4" rx=".8"/><rect x="36" y="13" width="128.2" height="5.4" rx=".8"/><rect x="36" y="20" width="73.9" height="5.4" rx=".8"/></g>
+<g fill="#f47230"><rect x="120.7" y="6" width="27.6" height="5.4" rx=".8"/><rect x="164.8" y="13" width="4.3" height="5.4" rx=".8"/><rect x="110.5" y="20" width="41.9" height="5.4" rx=".8"/></g>
+<g fill="#00b894"><rect x="148.9" y="6" width="14.5" height="5.4" rx=".8"/><rect x="169.7" y="13" width="10.3" height="5.4" rx=".8"/><rect x="153" y="20" width="27" height="5.4" rx=".8"/></g>
+<rect x="164" y="6" width="16" height="5.4" rx=".8" fill="#c2c2c2"/>
+<g><g fill="#fff"><text x="38" y="9.7">59%</text><text x="38" y="16.7">89%</text><text x="38" y="23.7">52%</text></g><text x="122.5" y="9.7">20%</text><text x="112.3" y="23.7">29%</text><text x="150.6" y="9.7">10%</text><text x="171.4" y="16.7">7%</text><text x="154.8" y="23.7">19%</text><text x="165.8" y="9.7">11%</text></g>
+</svg>
+</figure>
+
+<div class="two">
+<div>
+<section>
+<h2>Prefill</h2>
+<ul>
+<li><b>8-bit multiplications.</b> cuBLAS does 90% of the multiplications with the weights in 8-bit integers and the rest in bf16. Each row of
+weights and of inputs has one scale, and the sums are exact 32-bit integers. The next kernel applies the scales as it loads the sums, without an
+extra pass.</li>
+<li><b>Careful rounding.</b> The weights are rounded with GPTQ while the model loads, on a text that the model wrote itself.</li>
+<li><b>Merged projections.</b> Those that read the same input are one multiplication, such as q, k, v, z and both gates of a Gated DeltaNet
+layer.</li>
+<li><b>Pieces that fit in the cache.</b> A layer runs through the prompt in pieces of about 640 tokens, so each kernel finds its input in the 48 MB L2 cache.
+The state S and the convolution's last inputs pass from piece to piece.</li>
+<li><b>Last layer.</b> Only the last token's logits are returned, so for the other tokens this layer computes just the keys and values, which decoding
+needs.</li>
+</ul>
+</section>
+</div>
+<div>
+<section>
+<h2>Decode</h2>
+<ul>
+<li><b>8-bit weights.</b> A step reads 799 MB of weights instead of 1,504 MB. Each group of 32 has its own scale. They are stored so that a thread's
+16-byte load is exactly what the Tensor Core instruction takes. The products are computed in bf16 with fp32 sums.</li>
+<li><b>Fused kernels.</b> A multiplication also does the RMSNorm before it and the SwiGLU, residual add or logits after it. Convolution, delta rule and
+gated RMSNorm are one kernel.</li>
+<li><b>State written once in 16 steps.</b> S is in fp16. Each step's change is two vectors, which are kept beside S and added back when it is read.
+Layers write in different steps, so that all steps take equally long.</li>
+<li><b>8-bit attention cache,</b> also with one scale per 32 numbers.</li>
+<li><b>One launch.</b> A step is recorded once as a CUDA graph and then replayed.</li>
+</ul>
+</section>
+</div>
+</div>
+
+<section>
+<h2>What limits it, and how I know it is correct</h2>
+<p><b>Prefill:</b> multiplying. It keeps the L4 at its 72 W power limit, and the clock drops from 2.04 to about 1.2 GHz. <b>Decode:</b> memory. For one
+sequence, 89% of the time goes on reading the weights, at 228 GB/s, close to the 235 GB/s of a simple copy.</p>
+<p>No layer or token is skipped. On the organizers' public test, 99.2% of the next tokens match the original model (the limit is 98%), and the
+mean KL divergence is 0.0016 (the limit is 0.01). My own tests give 99.0% on English and code, and 98.6% on 16 other languages and code.</p>
+</section>
+<section>
+<h2>What is mine and what is not</h2>
+<p>From libraries: cuBLAS and PyTorch's <code>scaled_dot_product_attention</code>, both in the prefill. From papers: the rounding method GPTQ (Frantar
+et al., 2022) and SmoothQuant's way of evening out the input channels (Xiao et al., 2022). The code for both and all other kernels were written for
+this hackathon with Claude Code as an AI assistant. The prefill's Gated DeltaNet kernels are those of the other PDFs, adapted to read 8-bit
+products and to continue from a saved state.</p>
+</section>
+</html>

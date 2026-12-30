@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>gdn_prefill</title>
+<link rel="stylesheet" href="style.css">
+
+<div class="top"><span>Gated DeltaNet Kernel Challenge, IICPC Winter AI Hackathon 2026</span><span>Aneesh Raman</span></div>
+<h1>gdn_prefill</h1>
+<p class="idea">One kernel runs through the whole prompt, 16 tokens at a time. The state stays in registers from the first token to the last, and helper
+threads prepare each chunk before it is needed.</p>
+
+<table>
+<tr><th>Size (prompts × tokens)<th>Baseline<th>This kernel<th>Speedup<th>Moving the data alone
+<tr><td>64 × 512<td>114.45 ms<td class="us">2.636 ms<td class="us">43.4×<td>2.58 ms
+<tr><td>1 × 16,384<td>90.36 ms<td class="us">1.510 ms<td class="us">59.8×<td>1.15 ms
+</table>
+<p class="note">NVIDIA L4, the organizers' evaluator, scored sizes. The last column is the size of everything read and written divided by about 235 GB/s,
+roughly what a simple copy kernel gets from the L4's memory.</p>
+
+<figure>
+<svg viewBox="0 0 180 31" font-size="2.75">
+<g fill="#555"><text x="0" y="3">Period</text><g text-anchor="middle"><text x="42.5" y="3">1</text><text x="58.5" y="3">2</text><text x="74.5" y="3">3</text><text x="90.5" y="3">4</text><text x="106.5" y="3">5</text><text x="122.5" y="3">6</text><text x="138.5" y="3">7</text><text x="154.5" y="3">8</text><text x="170.5" y="3">9</text></g></g>
+<text x="0" y="8.7">Helper warp 1</text><text x="0" y="14.7">Helper warp 2</text><text x="0" y="20.7">Helper warp 3</text><text x="0" y="27.7">4 worker warps</text>
+<g fill="#cce3fd"><rect x="35" y="5" width="47.4" height="5.4" rx="1"/><rect x="83" y="5" width="47.4" height="5.4" rx="1"/><rect x="131" y="5" width="47.4" height="5.4" rx="1"/>
+<rect x="51" y="11" width="47.4" height="5.4" rx="1"/><rect x="99" y="11" width="47.4" height="5.4" rx="1"/><path d="M148 11H178.4V16.4H148a1 1 0 0 1-1-1V12a1 1 0 0 1 1-1Z"/>
+<rect x="67" y="17" width="47.4" height="5.4" rx="1"/><rect x="115" y="17" width="47.4" height="5.4" rx="1"/><path d="M164 17H178.4V22.4H164a1 1 0 0 1-1-1V18a1 1 0 0 1 1-1Z"/></g>
+<g fill="#257de0"><rect x="83" y="24" width="15.4" height="5.4" rx="1"/><rect x="99" y="24" width="15.4" height="5.4" rx="1"/><rect x="115" y="24" width="15.4" height="5.4" rx="1"/><rect x="131" y="24" width="15.4" height="5.4" rx="1"/><rect x="147" y="24" width="15.4" height="5.4" rx="1"/><rect x="163" y="24" width="15.4" height="5.4" rx="1"/></g>
+<g text-anchor="middle"><text x="58.7" y="8.7">prepares chunk 1</text><text x="106.7" y="8.7">chunk 4</text><text x="154.7" y="8.7">chunk 7</text><text x="74.7" y="14.7">prepares chunk 2</text><text x="122.7" y="14.7">chunk 5</text><text x="162.7" y="14.7">chunk 8</text>
+<text x="90.7" y="20.7">prepares chunk 3</text><text x="138.7" y="20.7">chunk 6</text><text x="170.7" y="20.7">chunk 9</text>
+<g fill="#fff"><text x="90.7" y="27.7">chunk 1</text><text x="106.7" y="27.7">chunk 2</text><text x="122.7" y="27.7">chunk 3</text><text x="138.7" y="27.7">chunk 4</text><text x="154.7" y="27.7">chunk 5</text><text x="170.7" y="27.7">chunk 6</text></g></g>
+</svg>
+</figure>
+
+<div class="cols">
+<section>
+<h2>What it computes</h2>
+<p>The rule of <code>gdn_decode</code> for every token of a prompt: each of the 16 heads has a state S (128 × 128), and every token fades it,
+corrects it and reads it. The kernel returns all outputs and the final state. Any batch size and prompt length work.</p>
+</section>
+<section>
+<h2>16 tokens at once</h2>
+<p>Each token needs the state that the one before it left. A chunk gets around this: its 16 tokens all read the state S from before the chunk,
+and a 16 × 16 triangular matrix L adds what they would have changed for each other. Leaving out the fades and fixed scales:</p>
+<p class="eq">Δ = (I + L)<sup>−1</sup> β (V − K S)<br>O = Q S + W Δ<br>S ← S + K<sup>T</sup> Δ</p>
+<p>K, Q, V and O hold the chunk's keys, queries, values and outputs. L and W come from products of its keys and queries.</p>
+</section>
+<section>
+<h2>How the work is divided</h2>
+<p>On the L4, 2 blocks share a head. Each has 4 worker warps and 3 helper warps, which is 224 threads.</p>
+<ul>
+<li>A worker warp owns 16 of the 128 columns of S. In every period it takes one chunk through the three equations.</li>
+<li>A helper warp loads a chunk's keys, queries and gates and computes everything that doesn't depend on S: lengths, fades, W and
+(I + L)<sup>−1</sup>. This takes 3 periods, so 3 helpers take turns and one chunk is ready in each.</li>
+</ul>
+</section>
+<section>
+<h2>How the data moves</h2>
+<ul>
+<li>S lives in the workers' registers in fp32 and goes to memory once, at the end.</li>
+<li>All large products run on the Tensor Cores, with bf16 inputs and fp32 sums. S is kept transposed, in the layout in which the instruction returns
+its result and takes its left input. So nothing is rearranged between the steps.</li>
+<li>Prepared chunks wait in shared memory, in 4 buffers used in turn. Padded rows keep the threads of a warp off the same memory bank.</li>
+<li>Keys, queries and values are requested a chunk ahead, which hides the time a load from main memory takes.</li>
+</ul>
+</section>
+</div>
+
+<section>
+<h2>What limits it, and how I know it is correct</h2>
+<p><b class="m">64 × 512:</b> memory speed. Inputs, outputs and final states are 606 MB, and moving them takes 2.58 of the 2.64 ms. <b class="m">1 × 16,384:</b> the chain of
+chunks. All 1,024 have to run one after the other, at 1.47 µs each, and a single prompt has only 32 blocks for the L4's 58 processors.</p>
+<p>It passes all of the organizers' checks on the L4, which cover odd sizes, the scored sizes and real inputs from the model. Relative to the largest value, the largest error is 0.8% in the outputs (limit 3%) and 0.35% in the state (limit
+2.5%).</p>
+</section>
+<section>
+<h2>What is mine and what is not</h2>
+<p>The chunk equations are published (Yang et al., <i>Parallelizing Linear Transformers with the Delta Rule over Sequence Length</i>, 2024), and the
+organizers' baseline uses them too. The kernel uses no library and no existing code. Its pipeline, with the state kept in registers, is its own
+design. It was written for this hackathon with Claude Code as an AI assistant.</p>
+</section>
+</html>

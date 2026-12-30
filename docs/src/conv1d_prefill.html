@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>conv1d_prefill</title>
+<link rel="stylesheet" href="style.css">
+
+<div class="top"><span>Gated DeltaNet Kernel Challenge, IICPC Winter AI Hackathon 2026</span><span>Aneesh Raman</span></div>
+<h1>conv1d_prefill</h1>
+<p class="idea">Outputs that follow each other share most of their inputs, so each thread loads 7 inputs once and computes 4 outputs from them.</p>
+
+<table>
+<tr><th>Size (prompts × tokens)<th>Baseline<th>This kernel<th>Speedup<th>NVIDIA's own copy
+<tr><td>64 × 512<td>96.52 ms<td class="us">3.295 ms<td class="us">29.3×<td>3.50 ms
+<tr><td>1 × 16,384<td>48.35 ms<td class="us">1.671 ms<td class="us">28.9×<td>1.75 ms
+</table>
+<p class="note">NVIDIA L4, the organizers' evaluator, scored sizes. The last column is how long NVIDIA's memory copy takes to move an
+array of the input's size, without computing anything.</p>
+
+<figure>
+<svg viewBox="0 0 180 34" font-size="2.75">
+<g fill="#555"><text x="37" y="3">3 tokens before the strip</text><text x="82" y="3">the strip's 4 tokens</text></g>
+<text x="0" y="10">Inputs of one channel</text>
+<g fill="#cce3fd"><rect x="37" y="5" width="14" height="8" rx="1"/><rect x="52" y="5" width="14" height="8" rx="1"/><rect x="67" y="5" width="14" height="8" rx="1"/></g>
+<g fill="#257de0"><rect x="82" y="5" width="14" height="8" rx="1"/><rect x="97" y="5" width="14" height="8" rx="1"/><rect x="112" y="5" width="14" height="8" rx="1"/><rect x="127" y="5" width="14" height="8" rx="1"/></g>
+<g text-anchor="middle"><text x="44" y="10">t−3</text><text x="59" y="10">t−2</text><text x="74" y="10">t−1</text>
+<g fill="#fff"><text x="89" y="10">t</text><text x="104" y="10">t+1</text><text x="119" y="10">t+2</text><text x="134" y="10">t+3</text></g></g>
+<text x="0" y="19">What each output uses</text>
+<g stroke="#1757ac" stroke-width="1.1" stroke-linecap="round"><path d="M37.6 18H95.4"/><path d="M52.6 22.6H110.4"/><path d="M67.6 27.2H125.4"/><path d="M82.6 31.8H140.4"/></g>
+<text x="98" y="19">output t</text><text x="113" y="23.6">output t+1</text><text x="128" y="28.2">output t+2</text><text x="143" y="32.8">output t+3</text>
+</svg>
+</figure>
+
+<div class="cols">
+<section>
+<h2>What it computes</h2>
+<p>Each of the 6,144 channels has its own 4 weights. An output is the weighted sum of the current input and the 3 before it (zeros before the
+first token), passed through SiLU. The kernel also returns every channel's last 4 inputs, which decoding starts from.</p>
+<p>Any batch size and prompt length work. Only the model's own sizes are fixed: 6,144 channels and 4 weights.</p>
+</section>
+<section>
+<h2>How the work is divided</h2>
+<p>One launch does the convolution, the SiLU and the saved inputs. The prompt is cut into strips of 4 tokens, and one block of
+384 threads computes a whole strip. Each thread takes 16 neighbouring channels (384 × 16 = 6,144). The grid is strips by batch size.</p>
+<p>Computed one by one, 4 outputs load 16 inputs. Together they need only 7 different ones: the strip's own 4 and the 3 before it. A thread
+keeps all 7 in registers and computes its 4 outputs from there.</p>
+</section>
+<section>
+<h2>How the data moves</h2>
+<ul>
+<li>The input is used in the layout it comes in. There is no padding, transposing or converted copy.</li>
+<li>A block covers every channel of its 4 tokens, so the 48 KB it writes are one unbroken stretch of memory, and so are the rows it reads.
+A thread loads and stores its channels in 16-byte pieces. My earlier version split a strip over 12 blocks and was 3 to 5% slower.</li>
+<li>The 3 inputs before a strip are also loaded by the strip before it. The timing shows that the second load comes from the cache, not from
+main memory.</li>
+<li>All math is in fp32, and each output is rounded to bf16 once. SiLU uses the GPU's fast approximate exponential and reciprocal. Shared memory isn't needed.</li>
+<li>The last 4 inputs are copied bit for bit, by the blocks that hold them.</li>
+</ul>
+</section>
+</div>
+
+<section>
+<h2>What limits it, and how I know it is correct</h2>
+<p>For 64 × 512, the input and the output are 805 MB together. The kernel moves them at 244 GB/s, faster than NVIDIA's own
+copy, so memory speed is what limits it. The interface fixes the size of both arrays, so there is very little left to save.</p>
+<p>It passes all of the organizers' checks on the L4, which cover odd sizes, the scored sizes and real inputs from the model. The largest error is 0.2% of the largest output (the limit is 2%), and the saved inputs match exactly.</p>
+</section>
+<section>
+<h2>What is mine and what is not</h2>
+<p>The kernel uses no library and no existing code. It was written for this hackathon with AI assistants: the first versions, including
+the 4-token strips, with OpenAI Codex and Google Antigravity, and the whole-row version with Claude Code.</p>
+</section>
+</html>

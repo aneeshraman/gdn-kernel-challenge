@@ -1,4 +1,4 @@
-"""All five kernels, one CUDA kernel launch each (conv1d_prefill is custom_v2's), and the full model (qwen_backbone.py).
+"""All five kernels, one CUDA kernel launch each, and the full model (qwen_backbone.py).
 gdn_prefill needs bf16 Tensor Cores (Ampere or newer, so not a T4)."""
 import ctypes as ct
 from pathlib import Path

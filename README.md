@@ -9,8 +9,8 @@ Measured on an NVIDIA L4 with the organizers' evaluator, at the scored sizes. Al
 
 | Kernel | Size | Baseline | This entry | Speedup |
 |---|---|---:|---:|---:|
-| `conv1d_prefill` | 64 × 512 | 96.51 ms | 3.455 ms | 27.9× |
-| | 1 × 16384 | 48.33 ms | 1.725 ms | 28.0× |
+| `conv1d_prefill` | 64 × 512 | 96.52 ms | 3.295 ms | 29.3× |
+| | 1 × 16384 | 48.35 ms | 1.671 ms | 28.9× |
 | `conv1d_decode` | B = 512 | 1.561 ms | 0.280 ms | 5.6× |
 | | B = 64 | 0.133 ms | 0.036 ms | 3.7× |
 | `gdn_prefill` | 64 × 512 | 114.45 ms | 2.636 ms | 43.4× |
@@ -59,7 +59,8 @@ data. The full model's prefill is different: it is limited by how fast the GPU c
 
 **Kernels.** Each one is a single launch that reads its input once.
 
-- `conv1d_prefill` computes strips of 4 tokens from the 7 inputs they share, so no input is loaded twice by a thread.
+- `conv1d_prefill` computes strips of 4 tokens from the 7 inputs they share, so no input is loaded twice by a thread. A
+  block covers all 6,144 channels of its strip, so it reads and writes unbroken stretches of memory.
 - `conv1d_decode` keeps a channel's 4-token window in one 64-bit word, so adding a token is a shift.
 - `gdn_prefill` applies the delta rule 16 tokens at a time with Tensor Cores. The state stays in registers for the whole
   sequence, while helper warps prepare the next chunks.
@@ -73,7 +74,8 @@ data. The full model's prefill is different: it is limited by how fast the GPU c
 - A prefill runs each layer through the prompt in pieces that fit in the L2 cache. The convolution and the delta rule
   carry their state from piece to piece. The loops that launch these pieces are in C++, because Python was too slow to
   keep the GPU busy.
-- Nine tenths of the prefill's multiplications use 8-bit integers, which Tensor Cores multiply twice as fast as bf16.
+- Nine tenths of the prefill's multiplications with the weights use 8-bit integers, which Tensor Cores multiply twice as
+  fast as bf16.
   Every token has its own scale for its inputs, and every output has its own scale for its weights. The weights are
   rounded while the model loads, using a text that the base model wrote itself from 64 short prompts. This makes
   loading take about a minute.
@@ -89,7 +91,7 @@ data. The full model's prefill is different: it is limited by how fast the GPU c
 | `modal_eval.py` | Runs the evaluator, or any test here, on a Modal GPU |
 | `compare.py` | Times several versions of one kernel on the same GPU |
 | `experiments/` | Other versions of the kernels, and the speed and accuracy tests behind the design |
-| `custom/`, `custom_v2/` | My first two versions of `conv1d_prefill`; the second is the one in the submission |
+| `custom/`, `custom_v2/` | My first two versions of `conv1d_prefill`; the submission's version grew out of the second |
 | `cudnn*/`, `nchw*/`, `dao/` | Library versions of `conv1d_prefill`, for comparison |
 | Everything else | The organizers' kit, unchanged |
 
@@ -106,4 +108,5 @@ data. The full model's prefill is different: it is limited by how fast the GPU c
 - `dao/` contains [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) by Dao-AILab (BSD 3-Clause), also for
   comparison only.
 - The kernels and the rest of the model code in `submission/` were written for this hackathon, with Claude Code as an AI
-  assistant for design, code and testing.
+  assistant for design, code and testing. The first two versions of `conv1d_prefill` were written with OpenAI Codex and
+  Google Antigravity.
